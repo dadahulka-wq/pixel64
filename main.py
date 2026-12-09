@@ -10,12 +10,15 @@ import threading
 import queue
 import time
 import math
+import socket
+import uuid
+import xml.etree.ElementTree as ET
 
 # ============================================================
 # PIXEL64 AI STUDIO 4.0
 # ============================================================
 
-APP_NAME = "PIXEL64 AI STUDIO 4.0"
+APP_NAME = "PIXEL64 AI STUDIO 4.1"
 MODEL_NAME = "yolov8s-worldv2.pt"
 
 PREVIEW_SIZE = 480
@@ -47,6 +50,13 @@ detected_objects = []
 ai_queue = queue.Queue()
 ai_running = False
 image_version = 0
+
+# Camera support: USB, built-in cameras, and network streams (RTSP/HTTP/MJPEG)
+camera = None
+camera_running = False
+camera_after_id = None
+camera_frame = None
+camera_cv2 = None
 
 # ============================================================
 # OBJECT VOCABULARY
@@ -774,9 +784,15 @@ def update_category_filter():
     })
 
     options = ["All categories"] + categories
+    previous_selection = category_filter_var.get()
 
     category_combo.configure(values=options)
-    category_filter_var.set("All categories")
+
+    # Preserve the selected category when refreshing the result panel.
+    if previous_selection in options:
+        category_filter_var.set(previous_selection)
+    else:
+        category_filter_var.set("All categories")
 
 
 def update_ai_results():
@@ -873,6 +889,55 @@ def clear_ai():
     update_ai_results()
 
     status_label.configure(text="AI results cleared.")
+
+
+# ============================================================
+# SAVE ORIGINAL IMAGE
+# ============================================================
+
+def save_original_image():
+    if current_image is None:
+        messagebox.showwarning(
+            "No image",
+            "Load an image or capture a photo first.",
+            parent=root
+        )
+        return
+
+    filename = filedialog.asksaveasfilename(
+        parent=root,
+        title="Save original image",
+        defaultextension=".png",
+        initialfile="pixel64_original.png",
+        filetypes=[
+            ("PNG image", "*.png"),
+            ("JPEG image", "*.jpg *.jpeg"),
+            ("WebP image", "*.webp")
+        ]
+    )
+
+    if not filename:
+        return
+
+    try:
+        path = Path(filename)
+        suffix = path.suffix.lower()
+
+        if suffix in (".jpg", ".jpeg"):
+            current_image.save(path, format="JPEG", quality=95, optimize=True)
+        elif suffix == ".webp":
+            current_image.save(path, format="WEBP", quality=95, method=6)
+        else:
+            current_image.save(path, format="PNG", optimize=True)
+
+        status_label.configure(
+            text=f"Original image saved: {path.name}"
+        )
+
+    except Exception as error:
+        messagebox.showerror(
+            "Save error", str(error), parent=root
+        )
 
 
 # ============================================================
@@ -973,7 +1038,7 @@ def save_report():
 
     try:
         with open(filename, "w", encoding="utf-8") as file:
-            file.write("PIXEL64 AI STUDIO 4.0 - DETECTION REPORT\n")
+            file.write("PIXEL64 AI STUDIO 4.1 - DETECTION REPORT\n")
             file.write("=" * 55 + "\n\n")
 
             file.write(f"Image: {filename_label.cget('text')}\n")
@@ -998,6 +1063,180 @@ def save_report():
         messagebox.showerror(
             "Report error", str(error), parent=root
         )
+
+
+# ============================================================
+# CAMERA: USB / WIFI STREAM / ONVIF DISCOVERY
+# ============================================================
+
+def start_camera():
+    global camera, camera_running, camera_frame, camera_cv2
+
+    if camera_running:
+        return
+
+    source = camera_source_var.get().strip()
+    if not source:
+        messagebox.showwarning("Camera", "Enter camera index or stream URL.", parent=root)
+        return
+
+    try:
+        import cv2
+        camera_cv2 = cv2
+        camera_input = int(source) if source.isdigit() else source
+        camera = cv2.VideoCapture(camera_input)
+
+        if not camera.isOpened():
+            camera.release()
+            camera = None
+            raise RuntimeError(
+                "Camera could not be opened. Check the URL, credentials, "
+                "network connection, and whether the camera provides a compatible stream."
+            )
+
+        camera_running = True
+        camera_frame = None
+        camera_status_label.configure(text="Connecting to camera...")
+        camera_tick()
+
+    except Exception as error:
+        camera = None
+        camera_running = False
+        messagebox.showerror("Camera connection failed", str(error), parent=root)
+        camera_status_label.configure(text="Camera not connected.")
+
+
+def camera_tick():
+    global camera_after_id, camera_frame
+
+    if not camera_running or camera is None:
+        return
+
+    try:
+        ok, frame = camera.read()
+        if ok and frame is not None:
+            camera_frame = frame.copy()
+            rgb = camera_cv2.cvtColor(frame, camera_cv2.COLOR_BGR2RGB)
+            preview = Image.fromarray(rgb)
+            preview.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(preview)
+            original_label.configure(image=photo, text="")
+            original_label.image = photo
+            camera_status_label.configure(text="Live camera preview")
+        else:
+            camera_status_label.configure(text="Waiting for camera frames...")
+    except Exception as error:
+        camera_status_label.configure(text=f"Camera read error: {error}")
+
+    camera_after_id = root.after(40, camera_tick)
+
+
+def capture_camera():
+    global current_image, ai_annotated_image, detected_objects, image_version
+
+    if not camera_running or camera_frame is None:
+        messagebox.showwarning("Camera", "Connect a camera and wait for the live preview first.", parent=root)
+        return
+
+    try:
+        rgb = camera_cv2.cvtColor(camera_frame, camera_cv2.COLOR_BGR2RGB)
+        current_image = Image.fromarray(rgb).convert("RGB")
+        image_version += 1
+        ai_annotated_image = None
+        detected_objects = []
+        filename_label.configure(text="Camera capture")
+        update_previews()
+        update_ai_results()
+        status_label.configure(text=f"Photo captured: {current_image.width} × {current_image.height}")
+    except Exception as error:
+        messagebox.showerror("Capture failed", str(error), parent=root)
+
+
+def stop_camera():
+    global camera, camera_running, camera_after_id, camera_frame
+
+    camera_running = False
+    if camera_after_id is not None:
+        try:
+            root.after_cancel(camera_after_id)
+        except Exception:
+            pass
+        camera_after_id = None
+
+    if camera is not None:
+        try:
+            camera.release()
+        except Exception:
+            pass
+        camera = None
+
+    camera_frame = None
+    camera_status_label.configure(text="Camera disconnected.")
+
+
+def discover_onvif_cameras():
+    # WS-Discovery returns ONVIF device service addresses.
+    # It does not automatically bypass camera login or proprietary protocols.
+    probe = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+        'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
+        'xmlns:dn="http://www.onvif.org/ver10/network/wsdl">'
+        '<e:Header><w:MessageID>urn:uuid:' + str(uuid.uuid4()) + '</w:MessageID>'
+        '<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>'
+        '<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>'
+        '</e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types>'
+        '</d:Probe></e:Body></e:Envelope>'
+    ).encode("utf-8")
+
+    found = set()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.settimeout(0.7)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.sendto(probe, ("239.255.255.250", 3702))
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                data, _ = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            try:
+                root_xml = ET.fromstring(data)
+                for element in root_xml.iter():
+                    if element.tag.endswith("XAddrs") and element.text:
+                        found.update(element.text.split())
+            except ET.ParseError:
+                continue
+    except OSError as error:
+        messagebox.showerror("ONVIF discovery", str(error), parent=root)
+        return
+    finally:
+        sock.close()
+
+    if found:
+        result = "\n".join(sorted(found))
+        messagebox.showinfo(
+            "ONVIF devices found",
+            "Found ONVIF device service addresses:\n\n" + result +
+            "\n\nCopy a compatible RTSP stream URL from the camera settings "
+            "and paste it into Camera source. Some cameras require username/password.",
+            parent=root
+        )
+    else:
+        messagebox.showinfo(
+            "ONVIF discovery",
+            "No ONVIF camera answered. Make sure the camera and computer are on "
+            "the same local network and ONVIF is enabled. You can still enter an "
+            "RTSP/HTTP stream URL manually.",
+            parent=root
+        )
+
+
+def close_app():
+    stop_camera()
+    root.destroy()
 
 
 # ============================================================
@@ -1098,7 +1337,7 @@ tk.Label(
 
 tk.Label(
     header,
-    text="  AI PIXEL ART STUDIO 4.0",
+    text="  AI PIXEL ART STUDIO 4.1",
     font=("Segoe UI", 12, "bold"),
     fg=MUTED,
     bg=BG
@@ -1328,6 +1567,12 @@ ttk.Button(
     command=open_image
 ).pack(side="left", padx=(0, 7))
 
+ttk.Button(
+    buttons,
+    text="SAVE ORIGINAL",
+    command=save_original_image
+).pack(side="left", padx=7)
+
 analyze_button = ttk.Button(
     buttons,
     text="ANALYZE IMAGE (AI)",
@@ -1358,6 +1603,36 @@ ttk.Button(
     text="SAVE REPORT",
     command=save_report
 ).pack(side="left", padx=7)
+
+
+# ============================================================
+# CAMERA CONTROLS
+# ============================================================
+
+camera_panel = tk.Frame(root, bg=PANEL, padx=12, pady=9)
+camera_panel.pack(fill="x", padx=25, pady=(2, 8))
+
+tk.Label(
+    camera_panel, text="CAMERA SOURCE",
+    fg=TEXT, bg=PANEL, font=("Segoe UI", 9, "bold")
+).pack(side="left", padx=(0, 8))
+
+camera_source_var = tk.StringVar(value="0")
+camera_source_entry = ttk.Entry(
+    camera_panel, textvariable=camera_source_var, width=48
+)
+camera_source_entry.pack(side="left", padx=4)
+
+ttk.Button(camera_panel, text="CONNECT", command=start_camera).pack(side="left", padx=4)
+ttk.Button(camera_panel, text="CAPTURE PHOTO", command=capture_camera).pack(side="left", padx=4)
+ttk.Button(camera_panel, text="DISCONNECT", command=stop_camera).pack(side="left", padx=4)
+ttk.Button(camera_panel, text="FIND ONVIF", command=discover_onvif_cameras).pack(side="left", padx=4)
+
+camera_status_label = tk.Label(
+    camera_panel, text="0 = USB/built-in camera | or enter RTSP/HTTP/MJPEG URL",
+    fg=MUTED, bg=PANEL, font=("Segoe UI", 8)
+)
+camera_status_label.pack(side="left", padx=10)
 
 
 # ============================================================
@@ -1555,4 +1830,5 @@ else:
 # START
 # ============================================================
 
+root.protocol("WM_DELETE_WINDOW", close_app)
 root.mainloop()
