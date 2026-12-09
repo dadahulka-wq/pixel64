@@ -1,4 +1,5 @@
+﻿__pycache__/
+*.pyc
 .venv/
-# AI model weights
-weights/
-*.pt
+.env
+main_zaloha*.py
